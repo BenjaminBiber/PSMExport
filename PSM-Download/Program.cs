@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using BenjaminBiber.PSM_Api;
 using BenjaminBiber.PSM_Api.Data.Clients;
 using BenjaminBiber.PSM_Api.Data.Options;
@@ -46,11 +47,20 @@ app.MapGet("/export", async (string? columns, IPsmExportService exportService, E
     return Results.File(encoding.GetBytes(csv), "text/csv; charset=utf-8", "psm-export.csv");
 });
 
-app.MapGet("/api-export", async (string? method, IPsmApiClient apiClient, ApiCsvBuilder csvBuilder, CancellationToken ct) =>
+app.MapGet("/api-export", async (string? method, IPsmApiClient apiClient, ApiCsvBuilder csvBuilder, IHttpClientFactory httpClientFactory, IConfiguration configuration, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(method))
     {
         return Results.BadRequest("Method is required.");
+    }
+
+    if (TryResolveRawApiPath(method, out var rawApiPath))
+    {
+        var rawItems = await LoadRawItemsAsync(httpClientFactory, configuration, rawApiPath!, ct);
+        var rawCsv = csvBuilder.BuildCsv(rawItems);
+        var rawEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+        var rawFileName = $"{ApiCsvBuilder.ToFileName(method)}.csv";
+        return Results.File(rawEncoding.GetBytes(rawCsv), "text/csv; charset=utf-8", rawFileName);
     }
 
     var methodInfo = typeof(IPsmApiClient).GetMethod(method, BindingFlags.Public | BindingFlags.Instance);
@@ -109,4 +119,66 @@ static bool IsGetAllMethod(MethodInfo? methodInfo)
 
     var parameters = methodInfo.GetParameters();
     return parameters.Length == 1 && parameters[0].ParameterType == typeof(CancellationToken);
+}
+
+static bool TryResolveRawApiPath(string method, out string? path)
+{
+    path = method switch
+    {
+        "GetAllKodeAsync" => "kode/",
+        "GetAllKodelisteAsync" => "kodeliste/",
+        "GetAllKodelisteFeldnameAsync" => "kodeliste_feldname/",
+        _ => null
+    };
+
+    return path is not null;
+}
+
+static async Task<List<JsonElement>> LoadRawItemsAsync(IHttpClientFactory httpClientFactory, IConfiguration configuration, string apiPath, CancellationToken ct)
+{
+    const string fallbackBaseUrl = "https://psm-api.bvl.bund.de/ords/psm/api-v1/";
+    const int pageSize = 1000;
+
+    var baseUrl = configuration.GetSection("PsmApi").Get<PsmApiOptions>()?.BaseUrl;
+    var client = httpClientFactory.CreateClient();
+    client.BaseAddress = new Uri(string.IsNullOrWhiteSpace(baseUrl) ? fallbackBaseUrl : baseUrl, UriKind.Absolute);
+
+    var result = new List<JsonElement>();
+    var offset = 0;
+
+    while (true)
+    {
+        var separator = apiPath.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+        var requestUri = $"{apiPath}{separator}offset={offset}&limit={pageSize}";
+
+        using var response = await client.GetAsync(requestUri, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var json = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+
+        if (!json.RootElement.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
+        {
+            break;
+        }
+
+        var count = 0;
+        foreach (var item in items.EnumerateArray())
+        {
+            result.Add(item.Clone());
+            count++;
+        }
+
+        var hasMore = json.RootElement.TryGetProperty("hasMore", out var hasMoreElement) &&
+                      hasMoreElement.ValueKind == JsonValueKind.True;
+
+        if (!hasMore || count == 0)
+        {
+            break;
+        }
+
+        offset += pageSize;
+    }
+
+    return result;
 }
